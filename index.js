@@ -8,10 +8,14 @@ import makeWASocket, {
 import axios from "axios";
 import pino from "pino";
 import {
+  getBotPaused,
+  getCustomerProfile,
   saveMessage,
   saveMessages,
+  setBotPaused,
   setFollowupOptIn,
   updateContact,
+  updateCustomerProfile,
 } from "./db.js";
 import {
   clearSupabaseAuthState,
@@ -63,6 +67,10 @@ const WEBHOOK_URL = normalizeWebhookUrl(process.env.VERCEL_WEBHOOK_URL);
 const GATEWAY_API_SECRET = process.env.GATEWAY_API_SECRET;
 const VERCEL_AUTOMATION_BYPASS_SECRET = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
 const BUSINESS_JID = normalizeJid(process.env.BUSINESS_JID);
+const BOT_ADMIN_JID = normalizeJid(process.env.BOT_ADMIN_JID);
+const AI_REPLY_LABEL_ID = process.env.WHATSAPP_AI_LABEL_ID || "ai_reply";
+const SKIN_PHOTO_HISTORY_NOTE =
+  "[Le client a envoyé une photo de peau dans WhatsApp. Le fichier n’a pas été téléchargé ni enregistré par le bot; il reste consultable dans cette conversation.]";
 const PORT = Number(
   process.env.PORT ||
     process.env.APP_PORT ||
@@ -120,6 +128,8 @@ let reconnectAttempt = 0;
 let connectedAt;
 let shuttingDown = false;
 let catalogSyncPromise = null;
+let botPaused = false;
+let aiLabelPromise = null;
 let whatsappPhase = "booting";
 let whatsappPhaseUpdatedAt = Date.now();
 let whatsappProgress = { phase: whatsappPhase };
@@ -361,7 +371,7 @@ async function syncCatalog(reason) {
   return catalogSyncPromise;
 }
 
-async function saveInbound(message, jid) {
+async function saveInbound(message, jid, bodyOverride) {
   const fromMe = Boolean(message.key?.fromMe);
   const timestamp = timestampDate(message.messageTimestamp);
   let wasInserted = true;
@@ -372,7 +382,7 @@ async function saveInbound(message, jid) {
       jid,
       messageId: message.key?.id,
       fromMe,
-      body: messageBody(message),
+      body: bodyOverride === undefined ? messageBody(message) : bodyOverride,
       messageType: Object.keys(messageContent(message))[0] || "unknown",
       timestamp,
     });
@@ -478,6 +488,43 @@ async function saveOutbound(jid, result, text, messageType) {
     logger.error(
       { err: safeErrorDetails(error), jid },
       "Réponse envoyée mais impossible à sauvegarder dans Supabase.",
+    );
+  }
+}
+
+async function applyAiReplyLabel(jid) {
+  if (!socket?.addLabel || !socket?.addChatLabel) return;
+
+  if (!aiLabelPromise) {
+    aiLabelPromise = socket
+      .addLabel("", { id: AI_REPLY_LABEL_ID, name: "Réponse IA", color: 6 })
+      .catch((error) => {
+        aiLabelPromise = null;
+        throw error;
+      });
+  }
+  await aiLabelPromise;
+
+  let labelJid = jid;
+  if (jid.endsWith("@s.whatsapp.net")) {
+    try {
+      labelJid =
+        (await socket.signalRepository?.lidMapping?.getLIDForPN(jid)) || jid;
+    } catch {
+      // Certaines sessions ne disposent pas encore du mapping LID.
+    }
+  }
+  await socket.addChatLabel(labelJid, AI_REPLY_LABEL_ID);
+}
+
+async function applyAiReplyLabelSafely(jid) {
+  try {
+    await applyAiReplyLabel(jid);
+  } catch (error) {
+    // L’étiquette est secondaire : son échec ne doit jamais annuler une réponse déjà envoyée.
+    logger.warn(
+      { err: safeErrorDetails(error), jid },
+      "Réponse envoyée, mais étiquette « Réponse IA » non appliquée.",
     );
   }
 }
@@ -690,6 +737,7 @@ async function handleOptOut(jid) {
 }
 
 async function requestBrainReply(jid, job) {
+  if (botPaused) return;
   const products = await refreshCatalog();
   const publicProducts = products.map(
     ({ id, title, description, price, currency, imageUrl }) => ({
@@ -701,6 +749,15 @@ async function requestBrainReply(jid, job) {
       hasImage: Boolean(imageUrl),
     }),
   );
+  let customerProfile = {};
+  try {
+    customerProfile = await getCustomerProfile(jid);
+  } catch (error) {
+    logger.warn(
+      { err: safeErrorDetails(error), jid },
+      "Profil client indisponible; la réponse continue avec l’historique.",
+    );
+  }
 
   try {
     const response = await axios.post(
@@ -711,6 +768,7 @@ async function requestBrainReply(jid, job) {
         message: job.content,
         catalogProducts: publicProducts,
         lastShownProducts: shownProductsByJid.get(jid) || [],
+        customerProfile,
       },
       {
         timeout: WEBHOOK_TIMEOUT_MS,
@@ -722,7 +780,22 @@ async function requestBrainReply(jid, job) {
         },
       },
     );
+    if (botPaused) {
+      logger.info({ jid, messageId: job.messageId }, "Réponse IA annulée car la pause globale a été activée.");
+      return;
+    }
+    if (response.data?.profile_updates) {
+      try {
+        await updateCustomerProfile(jid, response.data.profile_updates);
+      } catch (error) {
+        logger.warn(
+          { err: safeErrorDetails(error), jid },
+          "Profil client reçu mais non enregistré.",
+        );
+      }
+    }
     await sendAction(jid, response.data, products);
+    await applyAiReplyLabelSafely(jid);
   } catch (error) {
     logger.error(
       {
@@ -807,6 +880,38 @@ async function drainReplies(jid, state, firstJob) {
   }
 }
 
+async function handleAdminCommand(jid, body) {
+  if (!BOT_ADMIN_JID || jid !== BOT_ADMIN_JID) return false;
+  const command = String(body || "").trim().toLocaleLowerCase("fr-FR");
+  if (!["!pause", "!reprendre", "!etat"].includes(command)) return false;
+
+  let text;
+  if (command === "!etat") {
+    text = botPaused
+      ? "Le bot est en pause globale. Envoie !reprendre pour le réactiver."
+      : "Le bot est actif sur toutes les discussions. Envoie !pause pour le mettre en pause.";
+  } else {
+    const nextPaused = command === "!pause";
+    try {
+      await setBotPaused(nextPaused, jid);
+      botPaused = nextPaused;
+      text = nextPaused
+        ? "Pause globale activée. Le bot ne répondra plus automatiquement dans les discussions jusqu’à !reprendre."
+        : "Le bot est réactivé pour toutes les discussions.";
+    } catch (error) {
+      logger.error(
+        { err: safeErrorDetails(error), jid },
+        "Impossible d’enregistrer l’état global du bot.",
+      );
+      text = "Je n’ai pas pu modifier l’état du bot. Vérifie que la migration Supabase a été appliquée, puis réessaie.";
+    }
+  }
+
+  const sent = await socket.sendMessage(jid, { text });
+  await saveOutbound(jid, sent, text, "conversation");
+  return true;
+}
+
 async function processLiveMessage(message, jid) {
   if (message.key?.fromMe) return;
   if (!claimInboundMessageId(message)) {
@@ -818,6 +923,7 @@ async function processLiveMessage(message, jid) {
   }
 
   const body = messageBody(message).trim().slice(0, 16000);
+  const hasPhoto = Boolean(messageContent(message).imageMessage);
   if (!body && isNonUserMessageWithoutText(message)) {
     logger.debug(
       {
@@ -830,9 +936,16 @@ async function processLiveMessage(message, jid) {
     return;
   }
 
+  // Les commandes de contrôle sont traitées avant toute sauvegarde ou appel IA.
+  if (await handleAdminCommand(jid, body)) return;
+
   let inserted = true;
   try {
-    inserted = await saveInbound(message, jid);
+    inserted = await saveInbound(
+      message,
+      jid,
+      hasPhoto ? [body, SKIN_PHOTO_HISTORY_NOTE].filter(Boolean).join("\n\n") : undefined,
+    );
   } catch (error) {
     // Même une erreur inattendue pendant la sauvegarde ne doit pas bloquer Vercel.
     logger.error(
@@ -844,6 +957,14 @@ async function processLiveMessage(message, jid) {
 
   if (isOptOutMessage(body)) {
     await handleOptOut(jid);
+    return;
+  }
+
+  if (botPaused) {
+    logger.info(
+      { jid, messageId: message.key?.id },
+      "Message enregistré pendant la pause globale; aucune réponse automatique envoyée.",
+    );
     return;
   }
 
@@ -865,6 +986,7 @@ async function processLiveMessage(message, jid) {
         `Fiche produit : ${product.title}`,
         product.imageUrl ? "imageMessage" : "conversation",
       );
+      await applyAiReplyLabelSafely(jid);
       return;
     }
     if (!products.length && catalogCache.refreshFailed) {
@@ -878,7 +1000,7 @@ async function processLiveMessage(message, jid) {
     return;
   }
 
-  if (!body) {
+  if (!body && !hasPhoto) {
     const text =
       "Je peux traiter les messages écrits pour le moment. Merci de m’envoyer votre demande en texte.";
     const sent = await socket.sendMessage(jid, { text });
@@ -886,7 +1008,10 @@ async function processLiveMessage(message, jid) {
     return;
   }
 
-  enqueueReply(jid, { messageId: message.key.id, content: body });
+  const brainContent = hasPhoto
+    ? [body, SKIN_PHOTO_HISTORY_NOTE].filter(Boolean).join("\n\n")
+    : body;
+  enqueueReply(jid, { messageId: message.key.id, content: brainContent });
 }
 
 async function dispatchManualMessage(body) {
@@ -1062,6 +1187,7 @@ async function connectToWhatsApp() {
       markOnlineOnConnect: false,
       logger: logger.child({ component: "baileys" }),
     });
+    aiLabelPromise = null;
     setWhatsAppPhase("waiting_for_whatsapp");
     logger.info("Socket Baileys créé; attente de la connexion WhatsApp.");
 
@@ -1213,6 +1339,19 @@ async function main() {
   server.listen(PORT, "0.0.0.0", () =>
     logger.info({ port: PORT }, "API Gateway prête."),
   );
+  if (!BOT_ADMIN_JID) {
+    logger.warn("BOT_ADMIN_JID absent : les commandes WhatsApp !pause/!reprendre sont désactivées.");
+  }
+  try {
+    botPaused = await getBotPaused();
+    logger.info({ paused: botPaused }, "État global du bot chargé depuis Supabase.");
+  } catch (error) {
+    // Un schéma non migré ne doit pas empêcher la passerelle existante de démarrer.
+    logger.warn(
+      { err: safeErrorDetails(error) },
+      "État global indisponible; le bot démarre actif. Appliquez supabase/schema.sql pour activer les commandes de pause.",
+    );
+  }
   await connectToWhatsApp();
 }
 

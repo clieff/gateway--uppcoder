@@ -107,3 +107,55 @@ export async function setFollowupOptIn(jid, optIn) {
   });
   if (error) throw error;
 }
+
+export async function getBotPaused() {
+  const { data, error } = await supabase
+    .from('bot_control')
+    .select('paused')
+    .eq('id', 1)
+    .maybeSingle();
+
+  if (error) throw error;
+  return Boolean(data?.paused);
+}
+
+export async function setBotPaused(paused, updatedBy) {
+  const { error } = await supabase
+    .from('bot_control')
+    .upsert({
+      id: 1,
+      paused: Boolean(paused),
+      updated_at: new Date().toISOString(),
+      updated_by: updatedBy || null,
+    }, { onConflict: 'id' });
+
+  if (error) throw error;
+}
+
+export async function updateCustomerProfile(jid, updates) {
+  const allowed = ['city', 'neighborhood', 'skin_type'];
+  const values = Object.fromEntries(
+    allowed
+      .filter((key) => typeof updates?.[key] === 'string' && updates[key].trim())
+      .map((key) => [key, updates[key].trim().slice(0, 120)]),
+  );
+  if (!jid || !Object.keys(values).length) return;
+
+  const { error } = await supabase
+    .from('contacts')
+    .update({ ...values, updated_at: new Date().toISOString() })
+    .eq('jid', jid);
+
+  if (error) throw error;
+}
+
+export async function getCustomerProfile(jid) {
+  const { data, error } = await supabase
+    .from('contacts')
+    .select('city,neighborhood,skin_type')
+    .eq('jid', jid)
+    .maybeSingle();
+
+  if (error) throw error;
+  return data || {};
+}
