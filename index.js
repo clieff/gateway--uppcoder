@@ -517,6 +517,10 @@ async function applyAiReplyLabel(jid) {
     }
   }
   await socket.addChatLabel(labelJid, AI_REPLY_LABEL_ID);
+  logger.info(
+    { jid: labelJid, labelId: AI_REPLY_LABEL_ID },
+    "Étiquette « Réponse IA » appliquée à la discussion.",
+  );
 }
 
 async function applyAiReplyLabelSafely(jid) {
