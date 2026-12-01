@@ -2,7 +2,9 @@ import "dotenv/config";
 import http from "node:http";
 import makeWASocket, {
   Browsers,
+  DEFAULT_CONNECTION_CONFIG,
   DisconnectReason,
+  fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
 } from "@whiskeysockets/baileys";
 import axios from "axios";
@@ -1151,6 +1153,23 @@ async function connectToWhatsApp() {
   connecting = true;
 
   try {
+    let waVersion = DEFAULT_CONNECTION_CONFIG.version;
+    try {
+      const latest = await fetchLatestBaileysVersion({
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (Array.isArray(latest?.version)) waVersion = latest.version;
+      logger.info(
+        { version: waVersion, isLatest: latest?.isLatest },
+        "Version WhatsApp compatible récupérée pour Baileys.",
+      );
+    } catch (error) {
+      logger.warn(
+        { version: waVersion, err: safeErrorDetails(error) },
+        "Version WhatsApp courante inaccessible; utilisation de la version fournie avec Baileys.",
+      );
+    }
+
     setWhatsAppPhase("loading_session");
     logger.info(
       { attempt: reconnectAttempt + 1 },
@@ -1175,6 +1194,7 @@ async function connectToWhatsApp() {
     logger.info("Création du socket Baileys.");
     let pairingCodeRequested = false;
     socket = makeWASocket({
+      version: waVersion,
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(
