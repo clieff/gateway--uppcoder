@@ -805,6 +805,10 @@ async function sendAction(jid, action, products, { strict = false } = {}) {
       await saveOutbound(jid, result, `Fiche produit : ${product.title}`, type);
     }
     if (cards.length) {
+      logger.info(
+        { jid, sentProducts: cards.length },
+        "Fiches du catalogue envoyées à la discussion.",
+      );
       rememberShownProducts(
         jid,
         cards.map(({ product }) => product),

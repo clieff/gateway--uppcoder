@@ -269,7 +269,8 @@ function productCaption(product) {
  * Envoie le catalogue sous forme de photos avec légende. Les fiches natives
  * (productMessage) sont écartées : leurs ids ne viennent pas du catalogue
  * WhatsApp, qui peut alors ignorer la fiche sans renvoyer d’erreur. Le message
- * image, lui, s’affiche toujours ; un produit sans photo part en texte.
+ * image, lui, s’affiche toujours ; un produit sans photo part en texte. Tous
+ * les produits fournis sont envoyés dans l’ordre, sans troncature de la liste.
  * Renvoie un tableau `{ product, result, type }` pour la journalisation.
  */
 export async function sendCatalogProductCards(
@@ -281,8 +282,7 @@ export async function sendCatalogProductCards(
 ) {
   const items = (products || [])
     .map((product) => normalizeProduct(product) || product)
-    .filter((product) => product?.id && product?.title)
-    .slice(0, 5);
+    .filter((product) => product?.id && product?.title);
 
   const sent = [];
   for (const [index, product] of items.entries()) {
