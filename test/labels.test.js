@@ -4,7 +4,9 @@ import assert from "node:assert/strict";
 import {
   DEFAULT_AI_LABEL_NAME,
   describeLabels,
+  deserializeLabels,
   pickLabelId,
+  serializeLabels,
   upsertLabel,
 } from "../labels.js";
 
@@ -52,6 +54,32 @@ test("pickLabelId renvoie null quand aucune étiquette ne correspond", () => {
   const labels = registry({ id: "9", name: "Commandes", color: 1 });
   assert.equal(pickLabelId(labels, { name: "Réponse IA" }), null);
   assert.equal(pickLabelId(new Map(), { name: "Réponse IA" }), null);
+});
+
+test("serializeLabels produit une forme mémorisable sans les étiquettes supprimées", () => {
+  const labels = registry(
+    { id: "3", name: "Réponse IA", color: 6 },
+    { id: "9", name: "Commandes", color: 1 },
+  );
+  upsertLabel(labels, { id: "9", deleted: true });
+
+  assert.deepEqual(serializeLabels(labels), [
+    { id: "3", name: "Réponse IA", color: 6 },
+  ]);
+  assert.deepEqual(serializeLabels(new Map()), []);
+  assert.deepEqual(serializeLabels(undefined), []);
+});
+
+test("deserializeLabels restaure le registre mémorisé", () => {
+  const labels = deserializeLabels([
+    { id: "3", name: "Réponse IA", color: 6 },
+    { name: "sans id" },
+  ]);
+
+  assert.equal(labels.size, 1);
+  assert.deepEqual(labels.get("3"), { id: "3", name: "Réponse IA", color: 6 });
+  assert.equal(pickLabelId(labels, { name: "réponse ia" }), "3");
+  assert.equal(deserializeLabels(undefined).size, 0);
 });
 
 test("describeLabels liste les étiquettes connues", () => {

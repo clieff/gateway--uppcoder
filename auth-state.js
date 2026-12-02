@@ -25,6 +25,8 @@ const FLUSH_DELAY_MS = Math.max(
 );
 const MAX_UPLOAD_ATTEMPTS = 3;
 const MAX_FLUSH_RETRY_DELAY_MS = 60_000;
+/** Un instantané complet d’état WhatsApp n’est pas gratuit : au plus un par jour. */
+const LABEL_SNAPSHOT_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const KEY_TYPES = [
   "app-state-sync-key",
   "app-state-sync-version",
@@ -195,7 +197,16 @@ function serialize(state) {
     keys[type] = Object.fromEntries(entries);
   }
   return Buffer.from(
-    JSON.stringify({ version: 2, creds: state.creds, keys }, BufferJSON.replacer),
+    JSON.stringify(
+      {
+        version: 2,
+        creds: state.creds,
+        keys,
+        labels: state.labels || [],
+        labelSnapshotAt: state.labelSnapshotAt || 0,
+      },
+      BufferJSON.replacer,
+    ),
     "utf8",
   );
 }
@@ -209,7 +220,12 @@ function hydrate(parsed) {
     }
     if (map.size) keys.set(type, map);
   }
-  return { creds: parsed?.creds || initAuthCreds(), keys };
+  return {
+    creds: parsed?.creds || initAuthCreds(),
+    keys,
+    labels: Array.isArray(parsed?.labels) ? parsed.labels : [],
+    labelSnapshotAt: Number(parsed?.labelSnapshotAt) || 0,
+  };
 }
 
 function putKey(keys, type, id, value) {
@@ -297,7 +313,7 @@ async function migrateLegacyState(onProgress) {
     );
   }
 
-  const migrated = { creds, keys };
+  const migrated = { creds, keys, labels: [], labelSnapshotAt: 0 };
   // Le nouvel état est écrit AVANT la suppression des anciens objets : une
   // coupure entre les deux laisse toujours une session récupérable.
   onProgress?.({ phase: "writing_migrated_session", restored });
@@ -344,7 +360,7 @@ async function loadState(onProgress) {
   if (migrated) return migrated;
 
   onProgress?.({ phase: "creating_new_session" });
-  return { creds: initAuthCreds(), keys: new Map() };
+  return { creds: initAuthCreds(), keys: new Map(), labels: [], labelSnapshotAt: 0 };
 }
 
 async function uploadState(payload = serialize(memoryState)) {
@@ -430,6 +446,45 @@ export async function clearSupabaseAuthState() {
     const { error } = await storage.remove(paths.slice(index, index + 100));
     if (error) throw error;
   }
+}
+
+/** Étiquettes WhatsApp Business mémorisées avec la session. */
+export function getStoredSessionLabels() {
+  return Array.isArray(memoryState?.labels) ? memoryState.labels : [];
+}
+
+/** Mémorise les étiquettes connues : elles survivent aux redémarrages. */
+export function saveStoredSessionLabels(labels) {
+  if (!memoryState) return;
+  memoryState.labels = Array.isArray(labels) ? labels : [];
+  dirty = true;
+  scheduleFlush();
+}
+
+/** Vrai si aucun instantané complet n’a été demandé depuis 24 h. */
+export function shouldRequestLabelSnapshot(now = Date.now()) {
+  return now - (Number(memoryState?.labelSnapshotAt) || 0) > LABEL_SNAPSHOT_INTERVAL_MS;
+}
+
+export function markLabelSnapshotRequested(at = Date.now()) {
+  if (!memoryState) return;
+  memoryState.labelSnapshotAt = at;
+  dirty = true;
+  scheduleFlush();
+}
+
+/**
+ * Supprime la version locale d’une collection d’état : WhatsApp renvoie alors
+ * l’instantané complet au lieu des seules modifications récentes.
+ */
+export function resetAppStateSyncVersion(name = "regular") {
+  if (!memoryState) return false;
+  const versions = memoryState.keys.get("app-state-sync-version");
+  if (!versions?.delete(name)) return false;
+  if (!versions.size) memoryState.keys.delete("app-state-sync-version");
+  dirty = true;
+  scheduleFlush();
+  return true;
 }
 
 export async function useSupabaseAuthState({ onProgress } = {}) {

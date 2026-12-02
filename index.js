@@ -22,12 +22,19 @@ import {
 import {
   DEFAULT_AI_LABEL_NAME,
   describeLabels,
+  deserializeLabels,
   pickLabelId,
+  serializeLabels,
   upsertLabel,
 } from "./labels.js";
 import {
   clearSupabaseAuthState,
   flushAuthState,
+  getStoredSessionLabels,
+  markLabelSnapshotRequested,
+  resetAppStateSyncVersion,
+  saveStoredSessionLabels,
+  shouldRequestLabelSnapshot,
   useSupabaseAuthState,
 } from "./auth-state.js";
 import {
@@ -550,6 +557,7 @@ async function refreshKnownLabels() {
   if (!socket?.resyncAppState) return;
   try {
     await socket.resyncAppState(["regular"], false);
+    saveStoredSessionLabels(serializeLabels(knownLabels));
     logger.info(
       { availableLabels: describeLabels(knownLabels) },
       "Étiquettes WhatsApp Business lues.",
@@ -1233,6 +1241,25 @@ async function connectToWhatsApp() {
       "Session WhatsApp chargée.",
     );
 
+    // Les étiquettes ne sont livrées que comme modifications d’état : sans
+    // rappel depuis la session, un redémarrage repartirait d’un registre vide.
+    knownLabels.clear();
+    for (const [id, label] of deserializeLabels(getStoredSessionLabels())) {
+      knownLabels.set(id, label);
+    }
+    if (knownLabels.size) {
+      logger.info(
+        { availableLabels: describeLabels(knownLabels) },
+        "Étiquettes WhatsApp Business restaurées.",
+      );
+    } else if (shouldRequestLabelSnapshot()) {
+      resetAppStateSyncVersion("regular");
+      markLabelSnapshotRequested();
+      logger.info(
+        "Aucune étiquette connue : lecture complète de l’état WhatsApp demandée.",
+      );
+    }
+
     setWhatsAppPhase("creating_socket");
     logger.info("Création du socket Baileys.");
     let pairingCodeRequested = false;
@@ -1250,8 +1277,7 @@ async function connectToWhatsApp() {
       markOnlineOnConnect: false,
       logger: logger.child({ component: "baileys" }),
     });
-    // Nouveau socket : les étiquettes seront relues à la connexion ouverte.
-    knownLabels.clear();
+    // Nouveau socket : les étiquettes (re)lues arriveront à la connexion ouverte.
     aiLabelWarningLogged = false;
     setWhatsAppPhase("waiting_for_whatsapp");
     logger.info("Socket Baileys créé; attente de la connexion WhatsApp.");
@@ -1269,7 +1295,9 @@ async function connectToWhatsApp() {
     socket.ev.on("labels.edit", (label) => {
       const known = knownLabels.get(label?.id);
       upsertLabel(knownLabels, label);
-      if (!label?.id || label.deleted) return;
+      if (!label?.id) return;
+      saveStoredSessionLabels(serializeLabels(knownLabels));
+      if (label.deleted) return;
       if (known?.name === label.name && known?.color === label.color) return;
       logger.info(
         { labelId: label.id, labelName: label.name, color: label.color },
