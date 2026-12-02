@@ -20,6 +20,12 @@ import {
   updateCustomerProfile,
 } from "./db.js";
 import {
+  DEFAULT_AI_LABEL_NAME,
+  describeLabels,
+  pickLabelId,
+  upsertLabel,
+} from "./labels.js";
+import {
   clearSupabaseAuthState,
   flushAuthState,
   useSupabaseAuthState,
@@ -70,7 +76,10 @@ const GATEWAY_API_SECRET = process.env.GATEWAY_API_SECRET;
 const VERCEL_AUTOMATION_BYPASS_SECRET = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
 const BUSINESS_JID = normalizeJid(process.env.BUSINESS_JID);
 const BOT_ADMIN_JID = normalizeJid(process.env.BOT_ADMIN_JID);
-const AI_REPLY_LABEL_ID = process.env.WHATSAPP_AI_LABEL_ID || "ai_reply";
+// Les étiquettes sont créées sur le téléphone ; ici on ne fait que les appliquer.
+const AI_REPLY_LABEL_ID = process.env.WHATSAPP_AI_LABEL_ID?.trim() || "";
+const AI_REPLY_LABEL_NAME =
+  process.env.WHATSAPP_AI_LABEL_NAME?.trim() || DEFAULT_AI_LABEL_NAME;
 const SKIN_PHOTO_HISTORY_NOTE =
   "[Le client a envoyé une photo de peau dans WhatsApp. Le fichier n’a pas été téléchargé ni enregistré par le bot; il reste consultable dans cette conversation.]";
 const PORT = Number(
@@ -131,7 +140,9 @@ let connectedAt;
 let shuttingDown = false;
 let catalogSyncPromise = null;
 let botPaused = false;
-let aiLabelPromise = null;
+/** Étiquettes WhatsApp Business découvertes depuis le téléphone. */
+const knownLabels = new Map();
+let aiLabelWarningLogged = false;
 let whatsappPhase = "booting";
 let whatsappPhaseUpdatedAt = Date.now();
 let whatsappProgress = { phase: whatsappPhase };
@@ -495,17 +506,25 @@ async function saveOutbound(jid, result, text, messageType) {
 }
 
 async function applyAiReplyLabel(jid) {
-  if (!socket?.addLabel || !socket?.addChatLabel) return;
+  if (!socket?.addChatLabel) return;
 
-  if (!aiLabelPromise) {
-    aiLabelPromise = socket
-      .addLabel("", { id: AI_REPLY_LABEL_ID, name: "Réponse IA", color: 6 })
-      .catch((error) => {
-        aiLabelPromise = null;
-        throw error;
-      });
+  const labelId = pickLabelId(knownLabels, {
+    id: AI_REPLY_LABEL_ID,
+    name: AI_REPLY_LABEL_NAME,
+  });
+  if (!labelId) {
+    if (!aiLabelWarningLogged) {
+      aiLabelWarningLogged = true;
+      logger.warn(
+        {
+          wantedLabel: AI_REPLY_LABEL_NAME,
+          availableLabels: describeLabels(knownLabels),
+        },
+        "Aucune étiquette existante à appliquer; crée-la sur le téléphone ou renseigne WHATSAPP_AI_LABEL_ID.",
+      );
+    }
+    return;
   }
-  await aiLabelPromise;
 
   let labelJid = jid;
   if (jid.endsWith("@s.whatsapp.net")) {
@@ -516,11 +535,31 @@ async function applyAiReplyLabel(jid) {
       // Certaines sessions ne disposent pas encore du mapping LID.
     }
   }
-  await socket.addChatLabel(labelJid, AI_REPLY_LABEL_ID);
+  await socket.addChatLabel(labelJid, labelId);
   logger.info(
-    { jid: labelJid, labelId: AI_REPLY_LABEL_ID },
-    "Étiquette « Réponse IA » appliquée à la discussion.",
+    { jid: labelJid, labelId },
+    "Étiquette WhatsApp appliquée à la discussion.",
   );
+}
+
+/**
+ * Force une lecture de l’état applicatif : c’est ce qui fait émettre les
+ * événements `labels.edit` des étiquettes déjà créées sur le téléphone.
+ */
+async function refreshKnownLabels() {
+  if (!socket?.resyncAppState) return;
+  try {
+    await socket.resyncAppState(["regular"], false);
+    logger.info(
+      { availableLabels: describeLabels(knownLabels) },
+      "Étiquettes WhatsApp Business lues.",
+    );
+  } catch (error) {
+    logger.warn(
+      { err: safeErrorDetails(error) },
+      "Lecture des étiquettes WhatsApp impossible; les discussions ne seront pas marquées.",
+    );
+  }
 }
 
 async function applyAiReplyLabelSafely(jid) {
@@ -1211,7 +1250,9 @@ async function connectToWhatsApp() {
       markOnlineOnConnect: false,
       logger: logger.child({ component: "baileys" }),
     });
-    aiLabelPromise = null;
+    // Nouveau socket : les étiquettes seront relues à la connexion ouverte.
+    knownLabels.clear();
+    aiLabelWarningLogged = false;
     setWhatsAppPhase("waiting_for_whatsapp");
     logger.info("Socket Baileys créé; attente de la connexion WhatsApp.");
 
@@ -1221,6 +1262,18 @@ async function connectToWhatsApp() {
           { err: safeErrorDetails(error) },
           "Échec d’enregistrement de la session Baileys dans Supabase Storage.",
         ),
+      );
+    });
+
+    // Les étiquettes créées sur le téléphone arrivent par l’état applicatif.
+    socket.ev.on("labels.edit", (label) => {
+      const known = knownLabels.get(label?.id);
+      upsertLabel(knownLabels, label);
+      if (!label?.id || label.deleted) return;
+      if (known?.name === label.name && known?.color === label.color) return;
+      logger.info(
+        { labelId: label.id, labelName: label.name, color: label.color },
+        "Étiquette WhatsApp Business disponible.",
       );
     });
 
@@ -1261,6 +1314,9 @@ async function connectToWhatsApp() {
         logger.info({ jid: socket.user?.id }, "WhatsApp Business connecté.");
         runInBackground("synchronisation du catalogue", () =>
           syncCatalog("connexion"),
+        );
+        runInBackground("lecture des étiquettes WhatsApp", () =>
+          refreshKnownLabels(),
         );
       }
       if (connection === "close") {
