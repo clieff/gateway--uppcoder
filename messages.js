@@ -2,7 +2,7 @@ import { normalizeMessageContent } from "@whiskeysockets/baileys";
 import { formatPrice, normalizeJid } from "./catalog.js";
 
 /**
- * Lecture pure des messages WhatsApp (contenu, texte, opt-out, destinataire).
+ * Lecture pure des messages WhatsApp (contenu, texte, destinataire).
  * Ces helpers vivent hors de index.js parce qu’importer index.js démarre le
  * serveur HTTP : sans ce module, ils ne seraient pas testables.
  */
@@ -18,9 +18,6 @@ const NON_USER_MESSAGE_TYPES = new Set([
   "eventNotificationMessage",
   "call",
 ]);
-
-export const OPT_OUT_PATTERN =
-  /^(stop|arret|arrêt|arreter|arrêter|desabonner|désabonner|desinscrire|désinscrire|unsubscribe)\b/i;
 
 export function messageContent(message) {
   return normalizeMessageContent(message?.message) || message?.message || {};
@@ -56,15 +53,16 @@ export function isNonUserMessageWithoutText(message) {
   );
 }
 
-export function isOptOutMessage(body) {
-  return OPT_OUT_PATTERN.test(String(body || "").trim());
+/** Une nouvelle discussion correspond à l’absence de tout message antérieur. */
+export function isNewDiscussion(hasPreviousMessage) {
+  return !hasPreviousMessage;
 }
 
 /**
  * WhatsApp peut livrer un même contact sous deux identités (@lid et le JID
  * téléphone). On privilégie systématiquement le JID PN quand il est fourni,
- * sinon l’historique, les contacts et les relances se retrouvent éclatés entre
- * deux conversations distinctes.
+ * sinon l’historique et les contacts se retrouvent éclatés entre deux
+ * conversations distinctes.
  */
 export function canonicalContactJid(message) {
   const primary = normalizeJid(message?.key?.remoteJid || "");

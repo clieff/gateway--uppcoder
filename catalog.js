@@ -228,6 +228,19 @@ export async function syncCatalogFromWhatsApp(
 }
 
 /**
+ * Sélectionne des produits du catalogue par identifiant, dans l’ordre demandé.
+ * Les identifiants absents du catalogue courant sont ignorés.
+ */
+export function pickProductsByIds(products, ids) {
+  const byId = new Map(
+    (products || []).map((product) => [String(product?.id ?? ''), product]),
+  );
+  return (Array.isArray(ids) ? ids : [])
+    .map((id) => byId.get(String(id)))
+    .filter(Boolean);
+}
+
+/**
  * Envoie un produit en photo avec sa légende (titre, description, prix).
  * La fiche native (productMessage) n’est plus utilisée : ses ids ne viennent pas
  * du catalogue WhatsApp, qui peut alors l’ignorer sans erreur et laisser le
@@ -339,8 +352,8 @@ export async function sendCatalogLink(sock, jid, businessJid = BUSINESS_JID, pro
   return sock.sendMessage(jid, { text });
 }
 
-// `normalizeProduct`, `formatPrice` et `preserveExistingImages` sont exportés
-// pour les tests unitaires.
+// `normalizeProduct`, `formatPrice`, `preserveExistingImages` et
+// `pickProductsByIds` sont exportés pour les tests unitaires.
 export {
   normalizeJid,
   normalizeProduct,

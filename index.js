@@ -12,12 +12,11 @@ import pino from "pino";
 import {
   getBotPaused,
   getCustomerProfile,
+  hasPreviousMessage,
   saveMessage,
   saveMessages,
   setBotPaused,
-  setFollowupOptIn,
   updateContact,
-  updateCustomerProfile,
 } from "./db.js";
 import {
   DEFAULT_AI_LABEL_NAME,
@@ -40,6 +39,7 @@ import {
 import {
   getCatalogProducts,
   normalizeJid,
+  pickProductsByIds,
   sendCatalogLink,
   sendCatalogProductCards,
   sendProductList,
@@ -50,8 +50,8 @@ import {
   buildProductText,
   businessLink,
   canonicalContactJid,
+  isNewDiscussion,
   isNonUserMessageWithoutText,
-  isOptOutMessage,
   messageBody,
   messageContent,
 } from "./messages.js";
@@ -87,6 +87,12 @@ const BOT_ADMIN_JID = normalizeJid(process.env.BOT_ADMIN_JID);
 const AI_REPLY_LABEL_ID = process.env.WHATSAPP_AI_LABEL_ID?.trim() || "";
 const AI_REPLY_LABEL_NAME =
   process.env.WHATSAPP_AI_LABEL_NAME?.trim() || DEFAULT_AI_LABEL_NAME;
+// Ces deux fiches du catalogue sont présentées au début de chaque discussion.
+const FEATURED_PRODUCT_IDS = String(process.env.FEATURED_PRODUCT_IDS || "ECL-001,g-1")
+  .split(",")
+  .map((id) => id.trim())
+  .filter(Boolean);
+const FEATURED_PRODUCTS_INTRO = "Voici nos deux produits phares :";
 const SKIN_PHOTO_HISTORY_NOTE =
   "[Le client a envoyé une photo de peau dans WhatsApp. Le fichier n’a pas été téléchargé ni enregistré par le bot; il reste consultable dans cette conversation.]";
 const PORT = Number(
@@ -261,6 +267,24 @@ function rememberShownProducts(jid, products) {
     .filter(Boolean)
     .slice(-MAX_SHOWN_PRODUCTS);
   if (ids.length) shownProductsByJid.set(jid, ids);
+}
+
+/**
+ * Vrai quand le message courant ouvre une nouvelle discussion avec ce client.
+ * La décision se lit dans l’historique Supabase, sans minuterie en mémoire.
+ * Un redémarrage Render ne renvoie donc pas les fiches à un contact existant.
+ * Si l’historique est illisible, on ne renvoie rien plutôt que de dupliquer.
+ */
+async function opensNewDiscussion(jid) {
+  try {
+    return isNewDiscussion(await hasPreviousMessage(jid));
+  } catch (error) {
+    logger.warn(
+      { err: safeErrorDetails(error), jid },
+      "Historique Supabase illisible; les fiches de présentation ne sont pas renvoyées.",
+    );
+    return false;
+  }
 }
 
 function isDirectChat(jid) {
@@ -582,6 +606,48 @@ async function applyAiReplyLabelSafely(jid) {
   }
 }
 
+/**
+ * Présente les fiches attendues au début de chaque discussion : c’est le
+ * premier contact avec les produits. Un échec d’envoi ne doit jamais annuler
+ * la réponse déjà envoyée au client.
+ */
+async function presentFeaturedProductsSafely(jid, products) {
+  const chosen = pickProductsByIds(products, FEATURED_PRODUCT_IDS);
+  if (!chosen.length) {
+    logger.warn(
+      { jid, productIds: FEATURED_PRODUCT_IDS },
+      "Produits de présentation introuvables dans le catalogue courant.",
+    );
+    return false;
+  }
+
+  let sentAny = false;
+  for (const [index, product] of chosen.entries()) {
+    try {
+      const result = await sendProductPhoto(
+        socket,
+        jid,
+        product,
+        index === 0 ? FEATURED_PRODUCTS_INTRO : "",
+      );
+      await saveOutbound(
+        jid,
+        result,
+        `Fiche produit : ${product.title}`,
+        product.imageUrl ? "imageMessage" : "conversation",
+      );
+      sentAny = true;
+    } catch (error) {
+      logger.warn(
+        { err: safeErrorDetails(error), jid, productId: product.id },
+        "Fiche de présentation non envoyée.",
+      );
+    }
+  }
+  rememberShownProducts(jid, chosen);
+  return sentAny;
+}
+
 async function sendCatalogUnavailableNotice(jid) {
   const text =
     "Je consulte nos stocks, un instant. Le catalogue est temporairement indisponible.";
@@ -770,27 +836,8 @@ async function sendAction(jid, action, products, { strict = false } = {}) {
   await saveOutbound(jid, sent, text, "conversation");
 }
 
-async function handleOptOut(jid) {
-  let text;
-  try {
-    await setFollowupOptIn(jid, false);
-    logger.info({ jid }, "Contact désinscrit des relances.");
-    text =
-      "C’est noté : votre désinscription est enregistrée. Vous ne recevrez plus nos messages de relance. Vous pouvez nous écrire à tout moment.";
-  } catch (error) {
-    logger.error(
-      { err: safeErrorDetails(error), jid },
-      "Désinscription du contact non enregistrée.",
-    );
-    text =
-      "Votre demande de désinscription n’a pas pu être enregistrée à cause d’un problème technique. Merci de réessayer plus tard ou de contacter notre équipe.";
-  }
-  const sent = await socket.sendMessage(jid, { text });
-  await saveOutbound(jid, sent, text, "conversation");
-}
-
 async function requestBrainReply(jid, job) {
-  if (botPaused) return;
+  if (botPaused) return false;
   const products = await refreshCatalog();
   const publicProducts = products.map(
     ({ id, title, description, price, currency, imageUrl }) => ({
@@ -835,20 +882,14 @@ async function requestBrainReply(jid, job) {
     );
     if (botPaused) {
       logger.info({ jid, messageId: job.messageId }, "Réponse IA annulée car la pause globale a été activée.");
-      return;
-    }
-    if (response.data?.profile_updates) {
-      try {
-        await updateCustomerProfile(jid, response.data.profile_updates);
-      } catch (error) {
-        logger.warn(
-          { err: safeErrorDetails(error), jid },
-          "Profil client reçu mais non enregistré.",
-        );
-      }
+      return false;
     }
     await sendAction(jid, response.data, products);
+    const featuredProductsSent = job.shouldPresentFeaturedProducts
+      ? await presentFeaturedProductsSafely(jid, products)
+      : false;
     await applyAiReplyLabelSafely(jid);
+    return featuredProductsSent;
   } catch (error) {
     logger.error(
       {
@@ -862,6 +903,7 @@ async function requestBrainReply(jid, job) {
       "Je rencontre un problème technique pour le moment. Votre message a bien été reçu ; nous reviendrons vers vous dès que possible.";
     const sent = await socket.sendMessage(jid, { text });
     await saveOutbound(jid, sent, text, "conversation");
+    return false;
   }
 }
 
@@ -874,9 +916,15 @@ async function requestBrainReply(jid, job) {
 function enqueueReply(jid, job) {
   let state = replyQueues.get(jid);
   if (!state) {
-    state = { running: false, pending: null };
+    state = {
+      running: false,
+      pending: null,
+      shouldPresentFeaturedProducts: false,
+    };
     replyQueues.set(jid, state);
   }
+  if (job.shouldPresentFeaturedProducts)
+    state.shouldPresentFeaturedProducts = true;
 
   if (state.running) {
     state.pending = job;
@@ -915,7 +963,14 @@ async function drainReplies(jid, state, firstJob) {
   try {
     while (job) {
       try {
-        await requestBrainReply(jid, job);
+        const featuredProductsSent = await requestBrainReply(jid, {
+          ...job,
+          shouldPresentFeaturedProducts:
+            state.shouldPresentFeaturedProducts ||
+            Boolean(job.shouldPresentFeaturedProducts),
+        });
+        if (featuredProductsSent)
+          state.shouldPresentFeaturedProducts = false;
       } catch (error) {
         logger.error(
           { err: safeErrorDetails(error), jid },
@@ -992,6 +1047,12 @@ async function processLiveMessage(message, jid) {
   // Les commandes de contrôle sont traitées avant toute sauvegarde ou appel IA.
   if (await handleAdminCommand(jid, body)) return;
 
+  // Lire l’historique avant d’y enregistrer le message courant, sinon il
+  // transformerait immédiatement une première discussion en discussion existante.
+  const shouldPresentFeaturedProducts = botPaused
+    ? false
+    : await opensNewDiscussion(jid);
+
   let inserted = true;
   try {
     inserted = await saveInbound(
@@ -1007,11 +1068,6 @@ async function processLiveMessage(message, jid) {
     );
   }
   if (!inserted) return;
-
-  if (isOptOutMessage(body)) {
-    await handleOptOut(jid);
-    return;
-  }
 
   if (botPaused) {
     logger.info(
@@ -1064,7 +1120,11 @@ async function processLiveMessage(message, jid) {
   const brainContent = hasPhoto
     ? [body, SKIN_PHOTO_HISTORY_NOTE].filter(Boolean).join("\n\n")
     : body;
-  enqueueReply(jid, { messageId: message.key.id, content: brainContent });
+  enqueueReply(jid, {
+    messageId: message.key.id,
+    content: brainContent,
+    shouldPresentFeaturedProducts,
+  });
 }
 
 async function dispatchManualMessage(body) {

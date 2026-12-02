@@ -10,7 +10,7 @@ const {
   buildProductText,
   businessLink,
   canonicalContactJid,
-  isOptOutMessage,
+  isNewDiscussion,
   messageBody,
 } = await import("../messages.js");
 
@@ -52,26 +52,10 @@ test("canonicalContactJid renvoie une chaîne vide sans destinataire", () => {
   assert.equal(canonicalContactJid(undefined), "");
 });
 
-test("isOptOutMessage reconnaît les demandes de désinscription", () => {
-  for (const body of [
-    "STOP",
-    "stop",
-    " Stop ",
-    "stop.",
-    "arrêter",
-    "arreter",
-    "désabonner",
-    "unsubscribe",
-  ]) {
-    assert.equal(isOptOutMessage(body), true, `« ${body} » devrait désinscrire`);
-  }
-});
-
-test("isOptOutMessage ignore les messages qui ne commencent pas par le mot-clé", () => {
-  for (const body of ["bonjour", "je veux arrêter mes relances", "stoppeur", ""]) {
-    assert.equal(isOptOutMessage(body), false, `« ${body} » ne doit pas désinscrire`);
-  }
-  assert.equal(isOptOutMessage(undefined), false);
+test("isNewDiscussion dépend de l’existence d’un message antérieur", () => {
+  assert.equal(isNewDiscussion(false), true);
+  assert.equal(isNewDiscussion(null), true);
+  assert.equal(isNewDiscussion(true), false);
 });
 
 test("messageBody lit le texte, les légendes et les réponses interactives", () => {

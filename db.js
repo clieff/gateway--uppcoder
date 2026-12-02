@@ -96,16 +96,16 @@ export async function updateContact({ jid, pushName, lastInteraction }) {
   if (error) throw error;
 }
 
-/**
- * Désinscription aux relances. La fonction SQL marque followup_opt_in = false,
- * ce qui sort immédiatement le contact du cron /api/relance.
- */
-export async function setFollowupOptIn(jid, optIn) {
-  const { error } = await supabase.rpc('set_followup_opt_in', {
-    p_jid: jid,
-    p_opt_in: Boolean(optIn),
-  });
+/** Indique si un message antérieur existe déjà pour ce contact dans Supabase. */
+export async function hasPreviousMessage(jid) {
+  const { data, error } = await supabase
+    .from('messages')
+    .select('wa_message_id')
+    .eq('jid', jid)
+    .limit(1)
+    .maybeSingle();
   if (error) throw error;
+  return Boolean(data);
 }
 
 export async function getBotPaused() {
@@ -128,23 +128,6 @@ export async function setBotPaused(paused, updatedBy) {
       updated_at: new Date().toISOString(),
       updated_by: updatedBy || null,
     }, { onConflict: 'id' });
-
-  if (error) throw error;
-}
-
-export async function updateCustomerProfile(jid, updates) {
-  const allowed = ['city', 'neighborhood', 'skin_type'];
-  const values = Object.fromEntries(
-    allowed
-      .filter((key) => typeof updates?.[key] === 'string' && updates[key].trim())
-      .map((key) => [key, updates[key].trim().slice(0, 120)]),
-  );
-  if (!jid || !Object.keys(values).length) return;
-
-  const { error } = await supabase
-    .from('contacts')
-    .update({ ...values, updated_at: new Date().toISOString() })
-    .eq('jid', jid);
 
   if (error) throw error;
 }

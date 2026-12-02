@@ -7,8 +7,14 @@ process.env.SUPABASE_URL ||= "https://example.supabase.co";
 process.env.SUPABASE_SERVICE_ROLE_KEY ||= "test-service-role-key";
 process.env.BUSINESS_JID ||= "237600000000@s.whatsapp.net";
 
-const { normalizeProduct, formatPrice, preserveExistingImages, sendCatalogProductCards, sendProductPhoto } =
-  await import("../catalog.js");
+const {
+  normalizeProduct,
+  formatPrice,
+  preserveExistingImages,
+  sendCatalogProductCards,
+  sendProductPhoto,
+  pickProductsByIds,
+} = await import("../catalog.js");
 
 function plainSpace(value) {
   return value.replace(/[\s\u00a0\u202f]+/g, " ");
@@ -202,4 +208,23 @@ test("sendProductPhoto envoie un texte quand le produit n’a pas de photo", asy
   assert.match(sock.sent[0].content.text, /^Voici le produit./);
   assert.match(sock.sent[0].content.text, /Sans photo/);
   assert.match(plainSpace(sock.sent[0].content.text), /1 000 FCFA/);
+});
+
+test("pickProductsByIds garde l’ordre demandé et ignore les ids absents", () => {
+  const catalog = [
+    { id: "ECL-001", title: "Éclat" },
+    { id: "g-1", title: "Gomme" },
+    { id: "10", title: "Sac" },
+  ];
+
+  assert.deepEqual(
+    pickProductsByIds(catalog, ["g-1", "ECL-001"]).map((product) => product.id),
+    ["g-1", "ECL-001"],
+  );
+  assert.deepEqual(
+    pickProductsByIds(catalog, ["ECL-001", "inconnu"]).map((product) => product.id),
+    ["ECL-001"],
+  );
+  assert.deepEqual(pickProductsByIds(catalog, []), []);
+  assert.deepEqual(pickProductsByIds(undefined, ["ECL-001"]), []);
 });
