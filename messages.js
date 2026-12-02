@@ -58,6 +58,24 @@ export function isNewDiscussion(hasPreviousMessage) {
   return !hasPreviousMessage;
 }
 
+/** Détecte les demandes explicites d’affichage du catalogue complet. */
+export function isBroadCatalogRequest(body) {
+  const text = String(body || "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLocaleLowerCase("fr-FR")
+    .replace(/[’'-]/g, " ")
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^(?:bonjour|salut|bonsoir)\s+/, "")
+    .replace(/\b(?:svp|s il vous plait)\b/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return /^(?:(?:donne|montre|envoie|affiche|presente|liste)\s+(?:(?:moi|nous)\s+)?|(?:je veux|je voudrais|je souhaite)\s+(?:(?:voir|avoir|recevoir)\s+)?|(?:peux tu|pouvez vous|pourrais je)\s+(?:(?:me\s+)?(?:montrer|envoyer|donner|voir)\s+)?)(?:(?:tous|toutes)\s+)?(?:(?:les|vos|votre|nos|notre|des|le|la|du)\s+)?(?:produits?|articles?|catalogue|gamme)(?:\s+disponibles?)?$/.test(text);
+}
+
 /**
  * WhatsApp peut livrer un même contact sous deux identités (@lid et le JID
  * téléphone). On privilégie systématiquement le JID PN quand il est fourni,

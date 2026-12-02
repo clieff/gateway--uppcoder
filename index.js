@@ -50,6 +50,7 @@ import {
   buildProductText,
   businessLink,
   canonicalContactJid,
+  isBroadCatalogRequest,
   isNewDiscussion,
   isNonUserMessageWithoutText,
   messageBody,
@@ -884,9 +885,21 @@ async function requestBrainReply(jid, job) {
       logger.info({ jid, messageId: job.messageId }, "Réponse IA annulée car la pause globale a été activée.");
       return false;
     }
-    await sendAction(jid, response.data, products);
+    const isCatalogRequest = isBroadCatalogRequest(job.content);
+    const action = isCatalogRequest
+      ? { ...response.data, type: "catalog_link", product_id: "", products: [] }
+      : response.data;
+    if (isCatalogRequest) {
+      logger.info(
+        { jid, messageId: job.messageId },
+        "Demande générale de produits détectée; envoi du catalogue.",
+      );
+    }
+    await sendAction(jid, action, products);
     const featuredProductsSent = job.shouldPresentFeaturedProducts
-      ? await presentFeaturedProductsSafely(jid, products)
+      ? action.type === "catalog_link"
+        ? products.length > 0
+        : await presentFeaturedProductsSafely(jid, products)
       : false;
     await applyAiReplyLabelSafely(jid);
     return featuredProductsSent;
