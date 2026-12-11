@@ -84,6 +84,9 @@ const GATEWAY_API_SECRET = process.env.GATEWAY_API_SECRET;
 const VERCEL_AUTOMATION_BYPASS_SECRET = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
 const BUSINESS_JID = normalizeJid(process.env.BUSINESS_JID);
 const BOT_ADMIN_JID = normalizeJid(process.env.BOT_ADMIN_JID);
+// Message d’accueil de ce compte : chaque passerelle peut donc avoir le sien,
+// même quand plusieurs passerelles partagent un seul cerveau.
+const WELCOME_MESSAGE = String(process.env.WELCOME_MESSAGE || "").trim().slice(0, 1000);
 // Les étiquettes sont créées sur le téléphone ; ici on ne fait que les appliquer.
 const AI_REPLY_LABEL_ID = process.env.WHATSAPP_AI_LABEL_ID?.trim() || "";
 const AI_REPLY_LABEL_NAME =
@@ -649,6 +652,29 @@ async function presentFeaturedProductsSafely(jid, products) {
   return sentAny;
 }
 
+/**
+ * Message d’accueil propre à ce compte, envoyé une seule fois par discussion,
+ * avant la réponse du cerveau. Le texte vient de WELCOME_MESSAGE, donc chaque
+ * passerelle a le sien même quand les deux partagent un seul cerveau.
+ * Le texte est enregistré dans l’historique : le cerveau sait déjà qu’il a été
+ * envoyé et ne le répète pas.
+ */
+async function sendWelcomeSafely(jid) {
+  if (!WELCOME_MESSAGE) return false;
+  try {
+    const sent = await socket.sendMessage(jid, { text: WELCOME_MESSAGE });
+    await saveOutbound(jid, sent, WELCOME_MESSAGE, "conversation");
+    return true;
+  } catch (error) {
+    // Un accueil non envoyé ne doit jamais empêcher la réponse du cerveau.
+    logger.warn(
+      { err: safeErrorDetails(error), jid },
+      "Message d’accueil non envoyé; la réponse continue.",
+    );
+    return false;
+  }
+}
+
 async function sendCatalogUnavailableNotice(jid) {
   const text =
     "Je consulte nos stocks, un instant. Le catalogue est temporairement indisponible.";
@@ -1137,6 +1163,8 @@ async function processLiveMessage(message, jid) {
   const brainContent = hasPhoto
     ? [body, SKIN_PHOTO_HISTORY_NOTE].filter(Boolean).join("\n\n")
     : body;
+  // Premier message de la discussion : accueil du compte, puis réponse du cerveau.
+  if (shouldPresentFeaturedProducts) await sendWelcomeSafely(jid);
   enqueueReply(jid, {
     messageId: message.key.id,
     content: brainContent,
